@@ -13,6 +13,127 @@ const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 app.use(cors());
 app.use(express.json());
 
+function shouldStreamResponse(req) {
+  const streamParam = req.query?.stream;
+  if (streamParam === "1" || streamParam === "true") return true;
+  if (req.get("x-stream") === "1") return true;
+
+  const acceptHeader = req.get("accept") || "";
+  return acceptHeader.includes("text/event-stream");
+}
+
+function shouldUseSse(req) {
+  const acceptHeader = req.get("accept") || "";
+  return acceptHeader.includes("text/event-stream");
+}
+
+function safeJsonParse(value) {
+  if (typeof value !== "string") return null;
+
+  try {
+    return JSON.parse(value);
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function readResponseText(response) {
+  try {
+    return await response.text();
+  } catch (_error) {
+    return "";
+  }
+}
+
+async function readResponseJson(response) {
+  try {
+    return await response.json();
+  } catch (_error) {
+    const text = await readResponseText(response);
+    return safeJsonParse(text);
+  }
+}
+
+function getOpenRouterErrorMessage(payload) {
+  if (payload && typeof payload?.error?.message === "string" && payload.error.message.trim()) {
+    return payload.error.message.trim();
+  }
+
+  return null;
+}
+
+function isNoEndpointsFound(message) {
+  return (
+    typeof message === "string" &&
+    message.toLowerCase().includes("no endpoints found")
+  );
+}
+
+function writeSseChunk(res, chunk) {
+  const lines = String(chunk ?? "").split("\n");
+  for (const line of lines) {
+    res.write(`data: ${line}\n`);
+  }
+  res.write("\n");
+}
+
+async function streamOpenRouterToClient(openrouterRes, res, { asSse }) {
+  if (!openrouterRes.body) {
+    throw new Error("OpenRouter did not return a stream.");
+  }
+
+  const decoder = new TextDecoder();
+  const reader = openrouterRes.body.getReader();
+  let buffer = "";
+  let fullText = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    buffer = buffer.replace(/\r\n/g, "\n");
+
+    while (true) {
+      const boundaryIndex = buffer.indexOf("\n\n");
+      if (boundaryIndex === -1) break;
+
+      const eventText = buffer.slice(0, boundaryIndex);
+      buffer = buffer.slice(boundaryIndex + 2);
+
+      const lines = eventText.split("\n");
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+
+        const dataText = line.slice(5).trim();
+        if (!dataText) continue;
+        if (dataText === "[DONE]") {
+          await reader.cancel();
+          return fullText;
+        }
+
+        const payload = safeJsonParse(dataText);
+        const delta =
+          payload?.choices?.[0]?.delta?.content ??
+          payload?.choices?.[0]?.message?.content ??
+          "";
+
+        if (!delta) continue;
+
+        fullText += delta;
+        if (asSse) {
+          writeSseChunk(res, delta);
+        } else {
+          res.write(delta);
+        }
+      }
+    }
+  }
+
+  buffer += decoder.decode();
+  return fullText;
+}
+
 const connectMongo = async () => {
   const mongoUri = process.env.MONGODB_URI;
 
@@ -38,6 +159,8 @@ app.get("/api/health", (_req, res) => {
 app.post("/api/ask-ai", async (req, res) => {
   try {
     const prompt = req.body?.prompt?.trim();
+    const wantsStream = shouldStreamResponse(req);
+    const wantsSse = wantsStream && shouldUseSse(req);
 
     if (!prompt) {
       return res.status(400).json({ error: "Prompt is required." });
@@ -49,51 +172,154 @@ app.post("/api/ask-ai", async (req, res) => {
 
     const preferredModel = process.env.OPENROUTER_MODEL || "openrouter/free";
     const fallbackModel = "openrouter/free";
+    const abortController = new AbortController();
 
-    const callOpenRouter = async (model) => {
+    req.on("aborted", () => {
+      abortController.abort();
+    });
+
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const buildOpenRouterRequest = (model, { stream }) => ({
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        "HTTP-Referer": process.env.APP_URL || "http://localhost:5173",
+        "X-Title": "MERN React Flow Demo"
+      },
+      body: JSON.stringify({
+        model,
+        stream: Boolean(stream),
+        messages: [{ role: "user", content: prompt }]
+      }),
+      signal: abortController.signal
+    });
+
+    const callOpenRouterJson = async (model) => {
       const openrouterRes = await fetch(OPENROUTER_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-          "HTTP-Referer": process.env.APP_URL || "http://localhost:5173",
-          "X-Title": "MERN React Flow Demo"
-        },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: "user", content: prompt }]
-        })
+        ...buildOpenRouterRequest(model, { stream: false })
       });
 
-      const data = await openrouterRes.json();
+      const data = await readResponseJson(openrouterRes);
       return { openrouterRes, data };
     };
 
-    let { openrouterRes, data } = await callOpenRouter(preferredModel);
+    const callOpenRouterStream = async (model) => {
+      const openrouterRes = await fetch(OPENROUTER_URL, {
+        ...buildOpenRouterRequest(model, { stream: true })
+      });
 
-    const noEndpoints =
-      !openrouterRes.ok &&
-      typeof data?.error?.message === "string" &&
-      data.error.message.toLowerCase().includes("no endpoints found");
+      if (!openrouterRes.ok) {
+        const payload = await readResponseJson(openrouterRes);
+        return { openrouterRes, payload };
+      }
+
+      return { openrouterRes, payload: null };
+    };
+
+    if (!wantsStream) {
+      let { openrouterRes, data } = await callOpenRouterJson(preferredModel);
+
+      const noEndpoints = !openrouterRes.ok && isNoEndpointsFound(getOpenRouterErrorMessage(data));
+
+      if (noEndpoints && preferredModel !== fallbackModel) {
+        ({ openrouterRes, data } = await callOpenRouterJson(fallbackModel));
+      }
+
+      if (!openrouterRes.ok) {
+        const errorMessage = getOpenRouterErrorMessage(data) || "OpenRouter request failed.";
+        return res.status(openrouterRes.status).json({ error: errorMessage });
+      }
+
+      const responseText = data?.choices?.[0]?.message?.content?.trim();
+
+      if (!responseText) {
+        return res.status(502).json({ error: "No response returned by AI model." });
+      }
+
+      return res.json({ response: responseText });
+    }
+
+    let { openrouterRes, payload } = await callOpenRouterStream(preferredModel);
+    const noEndpoints = !openrouterRes.ok && isNoEndpointsFound(getOpenRouterErrorMessage(payload));
 
     if (noEndpoints && preferredModel !== fallbackModel) {
-      ({ openrouterRes, data } = await callOpenRouter(fallbackModel));
+      ({ openrouterRes, payload } = await callOpenRouterStream(fallbackModel));
     }
 
     if (!openrouterRes.ok) {
-      const errorMessage = data?.error?.message || "OpenRouter request failed.";
+      const errorMessage = getOpenRouterErrorMessage(payload) || "OpenRouter request failed.";
       return res.status(openrouterRes.status).json({ error: errorMessage });
     }
 
-    const responseText = data?.choices?.[0]?.message?.content?.trim();
-
-    if (!responseText) {
-      return res.status(502).json({ error: "No response returned by AI model." });
+    if (wantsSse) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+    } else {
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
     }
 
-    res.json({ response: responseText });
+    const openrouterContentType = openrouterRes.headers?.get?.("content-type") || "";
+    if (openrouterContentType.includes("application/json")) {
+      const data = await readResponseJson(openrouterRes);
+      const responseText = data?.choices?.[0]?.message?.content?.trim();
+
+      if (!responseText) {
+        if (!res.headersSent) {
+          return res.status(502).json({ error: "No response returned by AI model." });
+        }
+        res.end();
+        return;
+      }
+
+      if (wantsSse) {
+        writeSseChunk(res, responseText);
+        res.write("data: [DONE]\n\n");
+      } else {
+        res.write(responseText);
+      }
+
+      res.end();
+      return;
+    }
+
+    const fullText = await streamOpenRouterToClient(openrouterRes, res, { asSse: wantsSse });
+
+    if (wantsSse) {
+      res.write("data: [DONE]\n\n");
+    }
+
+    if (!fullText.trim()) {
+      if (!res.headersSent) {
+        return res.status(502).json({ error: "No response returned by AI model." });
+      }
+    }
+
+    res.end();
   } catch (error) {
-    res.status(500).json({ error: error.message || "Failed to ask AI." });
+    const message = error?.message || "Failed to ask AI.";
+
+    if (res.headersSent) {
+      try {
+        res.end();
+      } catch (_ignore) {
+        // ignore
+      }
+      return;
+    }
+
+    res.status(500).json({ error: message });
   }
 });
 

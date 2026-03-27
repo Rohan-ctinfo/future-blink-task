@@ -261,6 +261,33 @@ body {
   line-height: 1.52;
 }
 
+.typing-caret {
+  display: inline-block;
+  width: 0.62ch;
+  height: 1.15em;
+  margin-left: 0.2ch;
+  vertical-align: text-bottom;
+  background: rgba(13, 35, 50, 0.78);
+  border-radius: 2px;
+  animation: caret-blink 1s steps(1) infinite;
+}
+
+.result-text[data-processing="true"] .typing-caret {
+  background: rgba(13, 35, 50, 0.72);
+}
+
+@keyframes caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
 .working-indicator {
   display: inline-flex;
   align-items: center;

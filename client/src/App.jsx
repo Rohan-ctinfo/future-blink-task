@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
+import axios from "axios";
 import {
   Background,
   Controls,
@@ -75,12 +76,48 @@ function getErrorMessage(payload, fallbackMessage) {
   return fallbackMessage;
 }
 
-async function parseJsonResponse(fetchResponse) {
+function safeJsonParse(value) {
+  if (typeof value !== "string") return null;
+
   try {
-    return await fetchResponse.json();
+    return JSON.parse(value);
   } catch (_error) {
     return null;
   }
+}
+
+function normalizeApiPayload(data) {
+  if (data && typeof data === "object") return data;
+  const parsed = safeJsonParse(data);
+  return parsed && typeof parsed === "object" ? parsed : null;
+}
+
+function getAxiosErrorMessage(error, fallbackMessage) {
+  try {
+    const responseData = error?.response?.data;
+    const payload = normalizeApiPayload(responseData);
+    return getErrorMessage(payload, fallbackMessage);
+  } catch (_ignore) {
+    return fallbackMessage;
+  }
+}
+
+function parseSseText(rawText) {
+  if (typeof rawText !== "string") return "";
+  const events = rawText.split(/\n\n+/);
+  const chunks = [];
+
+  for (const evt of events) {
+    const lines = evt.split("\n");
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trimStart();
+      if (!data || data === "[DONE]") continue;
+      chunks.push(data);
+    }
+  }
+
+  return chunks.join("");
 }
 
 function FlowCanvas() {
@@ -173,16 +210,65 @@ function FlowCanvas() {
     setStatus({ tone: "working", text: "Agent is working... generating answer." });
 
     try {
-      const responseFromApi = await fetch(`${API_BASE}/api/ask-ai`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt })
-      });
+      let streamMode = "unknown"; // unknown | json | sse | text
+      let lastPreview = "";
 
-      const payload = await parseJsonResponse(responseFromApi);
+      const responseFromApi = await axios.post(
+        `${API_BASE}/api/ask-ai`,
+        { prompt },
+        {
+          params: { stream: 1 },
+          headers: { "Content-Type": "application/json", Accept: "text/plain" },
+          responseType: "text",
+          onDownloadProgress: (progressEvent) => {
+            const rawText = progressEvent?.event?.target?.responseText;
+            if (typeof rawText !== "string" || !rawText) return;
 
-      if (!responseFromApi.ok) {
-        throw new Error(getErrorMessage(payload, "Failed to run flow."));
+            if (streamMode === "unknown") {
+              const trimmed = rawText.replace(/^\uFEFF/, "").trimStart();
+              if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                streamMode = "json";
+              } else if (trimmed.startsWith("data:")) {
+                streamMode = "sse";
+              } else {
+                streamMode = "text";
+              }
+            }
+
+            if (streamMode === "json") return;
+
+            const nextPreview =
+              streamMode === "sse" ? parseSseText(rawText) : rawText;
+
+            if (nextPreview && nextPreview !== lastPreview) {
+              lastPreview = nextPreview;
+              setResultText(nextPreview);
+            }
+          }
+        }
+      );
+
+      const payload = normalizeApiPayload(responseFromApi.data);
+
+      if (!payload) {
+        if (streamMode === "sse") {
+          const sseText = parseSseText(responseFromApi.data);
+          if (sseText.trim()) {
+            setResultText(sseText);
+            setStatus({ tone: "success", text: "Flow completed successfully." });
+            return;
+          }
+        }
+
+        const rawText =
+          typeof responseFromApi.data === "string" ? responseFromApi.data : "";
+        if (rawText.trim()) {
+          setResultText(rawText);
+          setStatus({ tone: "success", text: "Flow completed successfully." });
+          return;
+        }
+
+        throw new Error("AI returned an empty response.");
       }
 
       const aiText = typeof payload?.response === "string" ? payload.response : "";
@@ -194,7 +280,11 @@ function FlowCanvas() {
       setResultText(aiText);
       setStatus({ tone: "success", text: "Flow completed successfully." });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unexpected error.";
+      const message = axios.isAxiosError(error)
+        ? getAxiosErrorMessage(error, "Failed to run flow.")
+        : error instanceof Error
+          ? error.message
+          : "Unexpected error.";
       setResultText("Could not generate response. Check backend/OpenRouter config.");
       setStatus({ tone: "error", text: message });
     } finally {
@@ -215,21 +305,19 @@ function FlowCanvas() {
     setStatus({ tone: "working", text: "Saving prompt and response to MongoDB..." });
 
     try {
-      const saveResponse = await fetch(`${API_BASE}/api/save`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, response })
-      });
+      const saveResponse = await axios.post(
+        `${API_BASE}/api/save`,
+        { prompt, response },
+        {
+          headers: { "Content-Type": "application/json" },
+          responseType: "json"
+        }
+      );
 
-      const payload = await parseJsonResponse(saveResponse);
-
-      if (!saveResponse.ok) {
-        throw new Error(getErrorMessage(payload, "Failed to save result."));
-      }
-
+      const payload = saveResponse?.data || {};
       setStatus({ tone: "success", text: `Saved successfully. ID: ${payload.id}` });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unexpected error.";
+      const message = getAxiosErrorMessage(error, "Failed to save result.");
       setStatus({ tone: "error", text: message });
     } finally {
       setSaving(false);
